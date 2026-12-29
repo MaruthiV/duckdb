@@ -1,3 +1,4 @@
+#include "duckdb/execution/aggregate/aggregate_input_spilling.hpp"
 #include "duckdb/execution/aggregate/radix_ht_sink_state.hpp"
 #include "duckdb/execution/aggregate/radix_ht_partition.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -8,6 +9,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace duckdb {
@@ -23,7 +25,8 @@ RadixHTGlobalSinkState::RadixHTGlobalSinkState(ClientContext &context_p, const R
       force_external(Settings::Get<DebugForceExternalSetting>(context)), config(*this),
       can_grow_live(number_of_threads > RadixHTConfig::GROW_STRATEGY_THREAD_THRESHOLD && !spill_plan &&
                     !force_external && RadixHTAdaptivity::CanGrowLive(config)),
-      finalize_done(0), scan_pin_properties(TupleDataPinProperties::DESTROY_AFTER_DONE), count_before_combining(0),
+      input_spill_plan(can_grow_live ? AggregateInputSpillPlan::TryCreate(radix_ht) : nullptr), finalize_done(0),
+      scan_pin_properties(TupleDataPinProperties::DESTROY_AFTER_DONE), count_before_combining(0),
       size_before_combining(0), max_partition_size(0) {
 	SetReservationFloor(context, MaxValue(config.GetRadixBits(), config.GetMaximumSinkRadixBits()));
 }
@@ -133,6 +136,7 @@ void RadixHTLocalSinkState::ResetForReuse(const RadixPartitionedHashTable &radix
 	size_after_abandon = 0;
 	extra_pinned = 0;
 	adaptivity.Reset();
+	spilled_input.reset();
 	if (contribution) {
 		contribution->Clear();
 	} else {
@@ -231,6 +235,33 @@ void RadixHTLocalSinkState::DetachData(optional_idx next_radix_bits) {
 	}
 	contribution->Append(*ht, next_radix_bits);
 	partitioning.reported_materialized_rows = 0;
+}
+
+bool RadixHTLocalSinkState::TrySpillInput(RadixHTGlobalSinkState &gstate, DataChunk &payload,
+                                          const unsafe_vector<idx_t> &filter) {
+	auto &plan = *gstate.input_spill_plan;
+	if (!ht->GetAdaptivityState().LookupsSkipped() || ht->Count() || filter != plan.aggregates) {
+		FlushSpilledInput();
+		return false;
+	}
+	if (!spilled_input) {
+		// Even an unordered sum can overflow if a lookup retry overtakes earlier inputs.
+		const auto bits = gstate.config.GetRadixBits();
+		if (ht->GetMaterializedCount()) {
+			DetachData(bits);
+		}
+		spilled_input = make_uniq<AggregateInputSpill>(gstate.context, plan, bits);
+	}
+	spilled_input->Append(group_chunk, payload, ht->HashSkippedGroups(group_chunk));
+	adaptivity.MaybeResumeLookups(*ht);
+	return true;
+}
+
+void RadixHTLocalSinkState::FlushSpilledInput() {
+	if (spilled_input) {
+		spilled_input->Publish(*contribution, *ht);
+		spilled_input.reset();
+	}
 }
 
 idx_t RadixHTLocalSinkState::GetMaterializedCount() const {
@@ -449,8 +480,13 @@ void RadixPartitionedHashTable::Sink(ExecutionContext &context, DataChunk &chunk
 	PopulateGroupChunk(group_chunk, chunk);
 
 	auto &ht = *lstate.ht;
-	if (gstate.external && !lstate.spilling) {
-		lstate.PrepareForSpill(gstate);
+	if (gstate.external) {
+		if (!lstate.spilling) {
+			lstate.PrepareForSpill(gstate);
+		}
+		if (gstate.input_spill_plan && lstate.TrySpillInput(gstate, payload_input, filter)) {
+			return;
+		}
 	}
 	ht.AddChunk(group_chunk, payload_input, filter);
 
@@ -505,6 +541,7 @@ void RadixPartitionedHashTable::Combine(ExecutionContext &context, GlobalSinkSta
 	gstate.config.ObserveMaterializedRows(lstate.partitioning, ht);
 	gstate.config.AdaptToData(ht);
 	lstate.combined_group_count = ht.Count();
+	lstate.FlushSpilledInput();
 	lstate.DetachData();
 	if (gstate.spill_plan && ShouldExportStates(gstate, lstate, ht)) {
 		gstate.config.SetRadixBitsToExternal();
@@ -584,6 +621,15 @@ void RadixPartitionedHashTable::Finalize(ClientContext &context, GlobalSinkState
 		if (bits < target && !CanCombineWithoutRepartitioning(gstate, bits)) {
 			bits = target;
 		}
+		// Split tasks finish out of order and append their output after batches already at the target width.
+		const bool preserve_order = gstate.input_spill_plan && gstate.external;
+		if (preserve_order) {
+			idx_t offset = 0;
+			for (auto &input : gstate.contributions) {
+				offset = input->SetBatchOffset(offset);
+			}
+		}
+		const auto contribution_count = gstate.contributions.size();
 		gstate.Repartition(bits);
 		if (!gstate.contributions.empty()) {
 			const auto count = RadixPartitioning::NumberOfPartitions(bits);
@@ -605,6 +651,15 @@ void RadixPartitionedHashTable::Finalize(ClientContext &context, GlobalSinkState
 					}
 				}
 			}
+			if (preserve_order && contribution_count < gstate.contributions.size()) {
+				for (auto &partition : gstate.partitions) {
+					auto &data = partition->data;
+					std::sort(data.begin(), data.end(),
+					          [](const unique_ptr<AggregateData> &a, const unique_ptr<AggregateData> &b) {
+						          return a->batch_index < b->batch_index;
+					          });
+				}
+			}
 			gstate.contributions.clear();
 		}
 	}
@@ -614,6 +669,13 @@ void RadixPartitionedHashTable::Finalize(ClientContext &context, GlobalSinkState
 		gstate.size_before_combining += native_size;
 		auto size =
 		    native_size + GroupedAggregateHashTable::GetCapacityForCount(partition->Count()) * sizeof(ht_entry_t);
+		if (gstate.input_spill_plan) {
+			// Each spilled input may still create a full group during finalization.
+			for (auto &input : partition->data) {
+				auto &rows = input->Rows();
+				size += rows.Count() * (GetLayout().GetRowWidth() - rows.GetLayout().GetRowWidth());
+			}
+		}
 		for (auto &exported : partition->exported_data) {
 			gstate.count_before_combining += exported->Count();
 			gstate.size_before_combining += exported->SizeInBytes();

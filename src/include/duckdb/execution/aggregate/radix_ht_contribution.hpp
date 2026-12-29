@@ -27,8 +27,11 @@ public:
 public:
 	//! Take the table's materialized rows, or export them to spillable storage.
 	void Append(GroupedAggregateHashTable &ht, optional_idx next_radix_bits = optional_idx());
+	void Append(AggregateDataPartition input);
 	void Export(ClientContext &context, const AggregateStateSpillPlan &plan, idx_t batch_size);
 	void Clear();
+	//! Make local batch indices consecutive across contributions before a split.
+	idx_t SetBatchOffset(idx_t offset);
 
 	//! Native row count and the widest physical partitioning represented here.
 	idx_t NativeCount() const;
@@ -47,6 +50,7 @@ public:
 private:
 	//! Groups indexed by the last table appended to this contribution.
 	idx_t indexed_groups = 0;
+	idx_t next_batch_index = 0;
 };
 
 } // namespace duckdb

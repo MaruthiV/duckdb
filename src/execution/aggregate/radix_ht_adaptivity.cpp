@@ -3,6 +3,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/execution/aggregate/aggregate_input_spilling.hpp"
 #include "duckdb/execution/aggregate/radix_ht_sink_state.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -166,6 +167,12 @@ void RadixHTAdaptivity::MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, c
 	if (reduction < MINIMUM_LOOKUP_REDUCTION && recent_reduction < MINIMUM_LOOKUP_REDUCTION) {
 		retry_interval_rows = ClampValue(lstate.GetMaterializedCount() / LOOKUP_RETRY_MATERIALIZED_ROWS_DIVISOR,
 		                                 MIN_LOOKUP_RETRY_ROWS, MAX_LOOKUP_RETRY_ROWS);
+		if (lstate.spilling && gstate.input_spill_plan) {
+			// Each retry seals the current partitions. Give narrower rows the same byte budget.
+			const auto bytes = retry_interval_rows * gstate.config.row_width;
+			retry_interval_rows =
+			    MinValue(MAX_LOOKUP_RETRY_ROWS, bytes / gstate.input_spill_plan->layout->GetRowWidth());
+		}
 		ht.SkipLookups();
 	}
 }

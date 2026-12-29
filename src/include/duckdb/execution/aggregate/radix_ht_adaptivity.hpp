@@ -28,6 +28,8 @@ public:
 	static bool CanGrowLive(const RadixHTConfig &config);
 	//! Handle a full local table or memory pressure.
 	SinkResult HandleSinkBoundary(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, bool memory_pressure);
+	//! Periodically retry lookups at an empty pointer table.
+	void MaybeResumeLookups(GroupedAggregateHashTable &ht) const;
 	void Reset();
 
 	//! Minimum cumulative input before lookups may first be skipped
@@ -40,8 +42,6 @@ private:
 	static bool TryGrow(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate);
 	//! Consider skipping lookups using the completed cycle, before abandonment.
 	void MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, const RadixHTLocalSinkState &lstate);
-	//! Periodically retry lookups at the existing capacity, after abandonment.
-	void MaybeResumeLookups(GroupedAggregateHashTable &ht) const;
 
 private:
 	static constexpr idx_t LOOKUP_HISTORY_DECAY_THRESHOLD_ROWS = 128ULL * 1024;

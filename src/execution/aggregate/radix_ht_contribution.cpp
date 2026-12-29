@@ -11,13 +11,31 @@ void RadixHTContribution::Append(GroupedAggregateHashTable &ht, optional_idx nex
 	const auto group_count = ht.GetAdaptivityState().LookupsSkipped() ? 0 : ht.Count();
 	auto data = ht.AcquireData(next_radix_bits);
 	for (auto &input : data) {
-		auto &partitions = native[input.radix_bits];
-		if (partitions.empty()) {
-			partitions.resize(RadixPartitioning::NumberOfPartitions(input.radix_bits));
-		}
-		partitions[input.partition_index].push_back(std::move(input.data));
+		Append(std::move(input));
 	}
 	indexed_groups = group_count;
+}
+
+void RadixHTContribution::Append(AggregateDataPartition input) {
+	auto &partitions = native[input.radix_bits];
+	if (partitions.empty()) {
+		partitions.resize(RadixPartitioning::NumberOfPartitions(input.radix_bits));
+	}
+	input.data->batch_index = next_batch_index++;
+	partitions[input.partition_index].push_back(std::move(input.data));
+}
+
+idx_t RadixHTContribution::SetBatchOffset(idx_t offset) {
+	if (offset) {
+		for (auto &partitions : native) {
+			for (auto &partition : partitions) {
+				for (auto &input : partition) {
+					input->batch_index += offset;
+				}
+			}
+		}
+	}
+	return offset + next_batch_index;
 }
 
 bool RadixHTContribution::CanScanDirectly() const {
@@ -59,6 +77,7 @@ void RadixHTContribution::Clear() {
 	}
 	exported_bytes = 0;
 	indexed_groups = 0;
+	next_batch_index = 0;
 	if (error.HasError()) {
 		error.Throw();
 	}

@@ -196,6 +196,8 @@ public:
 	}
 	//! Skip lookups until resuming at an empty pointer table.
 	void SkipLookups();
+	//! Account for a skipped chunk and hash it for direct partitioning.
+	Vector &HashSkippedGroups(DataChunk &groups);
 	void ResumeLookups();
 	//! Enable a fresh sketch before inserting groups, or disable the current sketch.
 	void EnableHLL(bool enable);

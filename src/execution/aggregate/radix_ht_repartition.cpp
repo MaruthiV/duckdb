@@ -120,6 +120,7 @@ vector<unique_ptr<AggregateData>> AggregateData::Repartition(ClientContext &cont
 	}
 	// All throwing work is complete. The children now inherit the destruction obligation.
 	for (idx_t i = 0; i < fanout; i++) {
+		result[i]->batch_index = batch_index;
 		result[i]->TakeRows(std::move(staging[i]));
 	}
 	ReleaseRows();

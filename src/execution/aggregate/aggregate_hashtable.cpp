@@ -458,6 +458,14 @@ void GroupedAggregateHashTable::SkipLookups() {
 	adaptivity.SkipLookups();
 }
 
+Vector &GroupedAggregateHashTable::HashSkippedGroups(DataChunk &groups) {
+	D_ASSERT(adaptivity.LookupsSkipped() && !adaptivity.HLLEnabled() && Count() == 0);
+	adaptivity.AddInput(groups.size());
+	adaptivity.BeginCycle();
+	HashGroups(groups, state, state.hashes);
+	return state.hashes;
+}
+
 void GroupedAggregateHashTable::ResumeLookups() {
 	D_ASSERT(Count() == 0);
 	adaptivity.ResumeLookups();

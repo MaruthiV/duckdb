@@ -19,6 +19,8 @@
 
 namespace duckdb {
 
+class AggregateInputSpill;
+struct AggregateInputSpillPlan;
 class RadixHTGlobalSinkState;
 class RadixHTLocalSinkState;
 struct AggregatePartition;
@@ -103,6 +105,8 @@ public:
 	RadixHTConfig config;
 	//! Inline rows wide enough to justify keeping the first fill indexed.
 	const bool can_grow_live;
+	//! Narrow input layout for skipped lookups after spilling.
+	unique_ptr<AggregateInputSpillPlan> input_spill_plan;
 
 	//! Contributions published by completed local sinks.
 	vector<unique_ptr<RadixHTContribution>> contributions;
@@ -143,6 +147,10 @@ public:
 	//! Detach native rows or start appending new rows at a wider radix width.
 	void DetachData(optional_idx next_radix_bits = optional_idx());
 
+	//! Keep skipped inputs and native states in the order this worker produced them.
+	bool TrySpillInput(RadixHTGlobalSinkState &gstate, DataChunk &payload, const unsafe_vector<idx_t> &filter);
+	void FlushSpilledInput();
+
 	//! Include earlier native rows when estimating growth and memory pressure.
 	idx_t GetMaterializedCount() const;
 	idx_t GetSizeInBytes() const;
@@ -173,6 +181,7 @@ public:
 
 	//! Native and exported local contributions at their actual widths.
 	unique_ptr<RadixHTContribution> contribution;
+	unique_ptr<AggregateInputSpill> spilled_input;
 
 private:
 	//! Native rows detached during in-memory partition growth.
