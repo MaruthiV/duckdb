@@ -1294,6 +1294,192 @@ TEST_CASE("Aggregate lookup retries recover a small recurring domain after uniqu
 	REQUIRE(fixture.ScanGroupCount() == unique_count);
 }
 
+static void WideCountState(BoundAggregateExpression &aggregate) {
+	// Give count the footprint of a wide set of inline aggregates.
+	aggregate.FunctionMutable().SetStateSizeCallback([](AggregateStateInput &) -> idx_t { return 1024; });
+}
+
+TEST_CASE("Wide aggregate rows stay indexed across successive local table fills", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("1GiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	// The first two fills see only distinct keys. The second pass should find them all.
+	const idx_t groups = 49152;
+	for (idx_t offset = 0; offset < 2 * groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		fixture.Sink();
+	}
+	REQUIRE_FALSE(fixture.Global().external);
+	fixture.Combine(0);
+	REQUIRE(PublishedNativeCount(fixture.Global()) == groups);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == groups);
+}
+
+TEST_CASE("Wide aggregate tables share the reservation across uneven inputs", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("512MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	auto &global = fixture.Global();
+	const idx_t groups = 98304;
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		fixture.Sink();
+	}
+	REQUIRE_FALSE(global.external);
+	REQUIRE(fixture.Local().GetSizeInBytes() > global.GetThreadLimit());
+	REQUIRE(fixture.Local().ht->Count() == groups);
+
+	// Workers starting later must still be able to sink their first fill.
+	for (idx_t worker = 1; worker < 4; worker++) {
+		fixture.Keys(0, groups);
+		fixture.Sink(worker);
+		fixture.Combine(worker);
+	}
+	REQUIRE_FALSE(global.external);
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount() == groups);
+}
+
+TEST_CASE("Wide aggregate tables combine at their existing partition width when they fit", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("512MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	const auto bits = fixture.Global().config.GetRadixBits();
+	const idx_t groups = 32768;
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		fixture.Sink(0);
+		fixture.Sink(1);
+	}
+	fixture.Combine(0);
+	fixture.Combine(1);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == groups);
+	REQUIRE(fixture.Global().partitions.size() == RadixPartitioning::NumberOfPartitions(bits));
+}
+
+TEST_CASE("Late aggregate workers account for large keys before filling their index", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("512MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	auto &global = fixture.Global();
+	const idx_t groups = 98304;
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		fixture.Sink(0);
+	}
+	REQUIRE_FALSE(global.external);
+	REQUIRE(fixture.Local().GetSizeInBytes() > global.GetThreadLimit());
+
+	// Each late worker is below its equal share, but the four tables together cannot stay pinned.
+	const idx_t late_groups = 16384;
+	for (idx_t offset = 0; offset < late_groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, late_groups, 2560);
+		for (idx_t worker = 1; worker < 4; worker++) {
+			fixture.Sink(worker);
+		}
+	}
+	CAPTURE(global.GetThreadLimit(), global.minimum_reservation.load(), fixture.Local(0).GetSizeInBytes(),
+	        fixture.Local(1).GetSizeInBytes(), global.external.load());
+	bool abandoned = global.external;
+	for (idx_t worker = 1; worker < 4; worker++) {
+		abandoned |= fixture.Local(worker).ht->Count() < late_groups;
+	}
+	REQUIRE(abandoned);
+	for (idx_t worker = 0; worker < 4; worker++) {
+		fixture.Combine(worker);
+	}
+	REQUIRE(global.extra_pinned == 0);
+	REQUIRE(fixture.ScanGroupCount() == groups + late_groups);
+}
+
+TEST_CASE("Concentrated wide aggregate groups still split for parallel combining", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("512MiB", true, LogicalType::BIGINT, 4, "count(*)", WideCountState);
+	const auto bits = fixture.Global().config.GetRadixBits();
+	const idx_t groups = 24576;
+	int64_t key = 0;
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.chunk.Reset();
+		{
+			auto writer = FlatVector::Writer<int64_t>(fixture.chunk.data[0], STANDARD_VECTOR_SIZE);
+			for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+				while (RadixPartitioning::ApplyMask(Hash(key), bits) != 0) {
+					key++;
+				}
+				writer.WriteValue(key++);
+			}
+		}
+		fixture.chunk.CheckCardinality(STANDARD_VECTOR_SIZE);
+		fixture.Sink(0);
+		fixture.Sink(1);
+	}
+	fixture.Combine(0);
+	fixture.Combine(1);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == groups);
+	REQUIRE(fixture.Global().partitions.size() > RadixPartitioning::NumberOfPartitions(bits));
+}
+
+TEST_CASE("Wide aggregate tables can spill before the first fill", "[radix_ht_sink]") {
+	const idx_t workers = 4;
+	RadixSinkFixture fixture("72MiB", true, LogicalType::VARCHAR, workers, "count(*)", WideCountState);
+	const idx_t groups = 9 * STANDARD_VECTOR_SIZE;
+	// Keep all four tables live until their combined rows exceed the buffer pool.
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		for (idx_t i = 0; i < workers; i++) {
+			fixture.Sink(i);
+		}
+	}
+	for (idx_t i = 0; i < workers; i++) {
+		fixture.Combine(i);
+	}
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(workers)) == groups);
+}
+
+TEST_CASE("A single wide aggregate sink can use space left by idle workers", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("72MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	const idx_t groups = 9 * STANDARD_VECTOR_SIZE;
+	for (idx_t offset = 0; offset < 2 * groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		fixture.Sink();
+	}
+	REQUIRE_FALSE(fixture.Global().external);
+	fixture.Combine(0);
+	REQUIRE(PublishedNativeCount(fixture.Global()) == groups);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == groups);
+}
+
+TEST_CASE("Raising the aggregate reservation keeps earlier workers accounted for", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("120MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	const idx_t groups = 9 * STANDARD_VECTOR_SIZE;
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups);
+		for (idx_t i = 0; i < 3; i++) {
+			fixture.Sink(i);
+		}
+	}
+	// The last worker needs more space for its keys while the first three tables are still pinned.
+	for (idx_t offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups, 4096);
+		fixture.Sink(3);
+	}
+	for (idx_t i = 0; i < 4; i++) {
+		fixture.Combine(i);
+	}
+	REQUIRE(fixture.Global().extra_pinned == 0);
+	REQUIRE(fixture.ScanGroupCount() == 2 * groups);
+}
+
+TEST_CASE("A reservation above the memory limit cannot fund live aggregate growth", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("128MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState);
+	auto &global = fixture.Global();
+	// The minimum reservation can exceed the buffer pool when many workers need partition buffers.
+	const auto minimum = 2 * global.memory_limit;
+	global.temporary_memory_state->SetMinimumReservation(minimum);
+	global.temporary_memory_state->SetRemainingSizeAndUpdateReservation(fixture.con.context->GetContext(), minimum);
+	REQUIRE(global.temporary_memory_state->GetReservation() > global.memory_limit);
+
+	const auto capacity = global.config.sink_capacity;
+	const auto threshold = GroupedAggregateHashTable::ResizeThreshold(capacity);
+	for (idx_t offset = 0; offset < threshold; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, capacity);
+		fixture.Sink();
+	}
+	REQUIRE(fixture.Local().ht->Capacity() == capacity);
+	REQUIRE(fixture.Local().ht->Count() <= STANDARD_VECTOR_SIZE);
+}
+
 TEST_CASE("Aggregate growth converges when cardinality is just above an occupancy limit", "[radix_ht_sink]") {
 	RadixSinkFixture fixture("2GB", false, LogicalType::BIGINT);
 	idx_t previous_capacity = fixture.Global().config.sink_capacity;
@@ -1518,6 +1704,39 @@ TEST_CASE("Failed aggregate repartition leaves partially copied states owned by 
 	}
 	REQUIRE(counts->destructor_visits.load() == counts->initialized.load());
 	REQUIRE(counts->destroyed.load() == counts->initialized.load());
+}
+
+TEST_CASE("Failed live aggregate growth keeps the first fill available for combine", "[radix_ht_sink]") {
+	DBConfig config;
+	auto &failure = AggregateAllocationFailure::Install(config);
+	RadixSinkFixture fixture("1GiB", true, LogicalType::VARCHAR, 4, "count(*)", WideCountState, config);
+	auto &global = fixture.Global();
+	auto &local = fixture.Local();
+	const auto capacity = global.config.sink_capacity;
+	const auto threshold = GroupedAggregateHashTable::ResizeThreshold(capacity);
+	idx_t offset = 0;
+	while (offset + 2 * STANDARD_VECTOR_SIZE < threshold) {
+		fixture.Keys(offset, capacity, 2048);
+		fixture.Sink();
+		offset += STANDARD_VECTOR_SIZE;
+	}
+	fixture.Keys(offset, capacity, 2048);
+	failure.FailAfter(*fixture.con.context, 2 * capacity * sizeof(ht_entry_t), 0);
+	fixture.Sink();
+	failure.Disable();
+	REQUIRE(failure.matches.load() > 0);
+	REQUIRE(local.ht->Capacity() == capacity);
+	REQUIRE(local.ht->Count() == 0);
+	REQUIRE(global.extra_pinned == 0);
+	REQUIRE_FALSE(local.ht->GetAdaptivityState().HLLEnabled());
+
+	const auto groups = offset + STANDARD_VECTOR_SIZE;
+	for (offset = 0; offset < groups; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Keys(offset, groups, 2048);
+		fixture.Sink();
+	}
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == groups);
 }
 
 TEST_CASE("Adaptive growth preserves rows under memory pressure", "[radix_ht_sink]") {

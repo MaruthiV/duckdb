@@ -13,6 +13,7 @@
 namespace duckdb {
 
 class GroupedAggregateHashTable;
+struct RadixHTConfig;
 class RadixHTGlobalSinkState;
 class RadixHTLocalSinkState;
 
@@ -23,6 +24,8 @@ public:
 	enum class SinkResult { UNCHANGED, ABANDONED, GROWN };
 
 public:
+	//! Whether a live resize can pay for itself before observing duplicate materialization.
+	static bool CanGrowLive(const RadixHTConfig &config);
 	//! Handle a full local table or memory pressure.
 	SinkResult HandleSinkBoundary(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, bool memory_pressure);
 	void Reset();

@@ -13,6 +13,7 @@
 #include "duckdb/execution/aggregate/aggregate_state_spilling.hpp"
 #include "duckdb/execution/aggregate/radix_ht_adaptivity.hpp"
 #include "duckdb/execution/aggregate/radix_ht_config.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/temporary_memory_manager.hpp"
 #include "duckdb/execution/aggregate/radix_ht_contribution.hpp"
 
@@ -41,10 +42,27 @@ public:
 	void SetReservationFloor(ClientContext &context, idx_t radix_bits);
 	//! Available memory per sink worker after deducting retained arenas.
 	idx_t GetThreadLimit() const {
-		const auto reservation = temporary_memory_state->GetReservation();
+		auto reservation = temporary_memory_state->GetReservation();
+		// Wide rows can exhaust the pool before any worker fills its pointer table.
+		if (reservation > memory_limit && can_grow_live &&
+		    BufferManager::GetBufferManager(context).HasTemporaryDirectory()) {
+			reservation = memory_limit;
+		}
 		const auto retained = retained_arena_size.load();
 		return (reservation - MinValue(reservation, retained)) / number_of_threads / 10 * 8;
 	}
+
+	//! Include tuple metadata and the headroom deducted by GetThreadLimit.
+	idx_t GetSinkReservationFloor() const {
+		return (minimum_reservation + number_of_threads * block_alloc_size) / 8 * 10;
+	}
+	//! Keep the same accounting for idle workers when another worker raises the reservation.
+	idx_t GetPinnedMinimum() const {
+		return GetSinkReservationFloor() > memory_limit ? 0 : minimum_reservation.load() / number_of_threads;
+	}
+	//! Charge pinned bytes above each worker's minimum to the shared reservation.
+	bool TryReservePinned(RadixHTLocalSinkState &lstate, idx_t size);
+	void ReleasePinned(RadixHTLocalSinkState &lstate);
 
 	//! Whether the aggregate arena may exceed the thread memory limit before the next check
 	bool StatePressureExceeded(const RadixHTLocalSinkState &lstate) const;
@@ -79,8 +97,12 @@ public:
 	const bool force_external;
 	//! Non-spillable arenas already published by completed sinks.
 	atomic<idx_t> retained_arena_size {0};
+	//! Combined demand above the minimum reservation of each worker.
+	atomic<idx_t> extra_pinned {0};
 	//! Config for partitioning
 	RadixHTConfig config;
+	//! Inline rows wide enough to justify keeping the first fill indexed.
+	const bool can_grow_live;
 
 	//! Contributions published by completed local sinks.
 	vector<unique_ptr<RadixHTContribution>> contributions;
@@ -141,6 +163,9 @@ public:
 	idx_t combined_group_count = 0;
 	//! Spillable size of the HT after it was last abandoned
 	idx_t size_after_abandon = 0;
+
+	//! This worker's share of the extra pinned bytes.
+	idx_t extra_pinned = 0;
 
 	//! Local partitioning and hash table adaptivity.
 	RadixHTConfig::LocalState partitioning;
