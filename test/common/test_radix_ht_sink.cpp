@@ -1371,6 +1371,129 @@ TEST_CASE("Aggregate lookup retries recover a small recurring domain after uniqu
 	REQUIRE(fixture.ScanGroupCount() == unique_count);
 }
 
+static void WideInlineState(BoundAggregateExpression &aggregate) {
+	// Give one aggregate the footprint of a wide set of inline aggregates.
+	aggregate.FunctionMutable().SetStateSizeCallback([](AggregateStateInput &) -> idx_t { return 1024; });
+}
+
+TEST_CASE("External aggregates defer wide states only while skipping lookups", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("256MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideInlineState);
+	fixture.Keys(0, STANDARD_VECTOR_SIZE, 24);
+	fixture.Sink();
+	fixture.Global().config.SetRadixBitsToExternal();
+	auto &local = fixture.Local();
+	local.PrepareForSpill(fixture.Global());
+	local.DetachData(fixture.Global().config.GetRadixBits());
+	auto &ht = *local.ht;
+	ht.SkipLookups();
+
+	const auto skipped = RadixHTAdaptivity::MIN_LOOKUP_RETRY_ROWS;
+	for (idx_t offset = 0; offset < skipped; offset += STANDARD_VECTOR_SIZE) {
+		fixture.Sink();
+		REQUIRE(ht.GetMaterializedCount() == 0);
+	}
+	REQUIRE_FALSE(ht.GetAdaptivityState().LookupsSkipped());
+	REQUIRE(ht.GetAdaptivityState().GetSinkCount() == STANDARD_VECTOR_SIZE + skipped);
+	fixture.Sink();
+	REQUIRE(ht.Count() == STANDARD_VECTOR_SIZE);
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2 + skipped / STANDARD_VECTOR_SIZE)) == STANDARD_VECTOR_SIZE);
+}
+
+static void CheckAggregateLookupRetry(bool split) {
+	RadixSinkFixture fixture(
+	    "256MiB", true, LogicalType::VARCHAR, 4, "sum(i::HUGEINT)", [](BoundAggregateExpression &aggregate) {
+		    WideInlineState(aggregate);
+		    aggregate.GetChildrenMutable()[0] = make_uniq<BoundReferenceExpression>(LogicalType::HUGEINT, 1);
+	    });
+	fixture.payload.Destroy();
+	fixture.payload.Initialize(*fixture.con.context, {LogicalType::HUGEINT});
+	auto &global = fixture.Global();
+	auto &context = fixture.con.context->GetContext();
+	global.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context, 48ULL << 20);
+	global.config.SetRadixBitsToExternal();
+	fixture.Keys(0, STANDARD_VECTOR_SIZE);
+
+	// Adding the two positive batches before the negative one would overflow.
+	const auto value = hugeint_t(int64_t(1) << 62, 0);
+	fixture.SetPayload(Value::HUGEINT(split ? -value : value));
+	fixture.Sink();
+	auto &ht = *fixture.Local().ht;
+	ht.Abandon();
+	ht.SkipLookups();
+	if (split) {
+		const auto bits = ht.GetRadixBits();
+		global.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context, 192ULL << 20);
+		global.config.SetRadixBitsToExternal();
+		REQUIRE(global.config.GetRadixBits() > bits);
+	}
+	fixture.SetPayload(Value::HUGEINT(split ? value : -value));
+	fixture.Sink();
+	REQUIRE(ht.Count() == 0);
+	ht.ResumeLookups();
+	fixture.SetPayload(Value::HUGEINT(value));
+	fixture.Sink();
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount(Value::HUGEINT(value)) == STANDARD_VECTOR_SIZE);
+}
+
+TEST_CASE("A lookup retry cannot overtake earlier spilled aggregate inputs", "[radix_ht_sink]") {
+	SECTION("At the same radix width") {
+		CheckAggregateLookupRetry(false);
+	}
+	SECTION("After splitting the first batch") {
+		CheckAggregateLookupRetry(true);
+	}
+}
+
+TEST_CASE("Deferred aggregate inputs follow native groups through a radix split", "[radix_ht_sink]") {
+	RadixSinkFixture fixture("512MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideInlineState);
+	auto &global = fixture.Global();
+	auto &context = fixture.con.context->GetContext();
+	global.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context, 1);
+	global.config.SetRadixBitsToExternal();
+	const auto bits = global.config.GetRadixBits();
+	fixture.Keys(0, STANDARD_VECTOR_SIZE, 32);
+	fixture.Sink(0);
+	auto &ht = *fixture.Local().ht;
+	ht.Abandon();
+	ht.SkipLookups();
+	fixture.Sink(0);
+	REQUIRE(ht.GetMaterializedCount() == 0);
+	fixture.Combine(0);
+
+	global.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context, 256ULL << 20);
+	global.config.SetRadixBitsToExternal();
+	REQUIRE(global.config.GetRadixBits() > bits);
+	fixture.Sink(1);
+	fixture.Combine(1);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(3)) == STANDARD_VECTOR_SIZE);
+
+	fixture.radix->ResetGlobalSinkState(*fixture.con.context, *fixture.global, 1);
+	fixture.radix->ResetLocalSinkState(fixture.context, *fixture.global, *fixture.locals[0]);
+	fixture.Sink(0);
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(1)) == STANDARD_VECTOR_SIZE);
+}
+
+TEST_CASE("Order-dependent aggregates keep their states when skipping lookups", "[radix_ht_sink]") {
+	RadixSinkFixture fixture(
+	    "256MiB", true, LogicalType::VARCHAR, 4, "count(*)", [](BoundAggregateExpression &aggregate) {
+		    WideInlineState(aggregate);
+		    aggregate.FunctionMutable().SetOrderDependent(AggregateOrderDependent::ORDER_DEPENDENT);
+	    });
+	fixture.Global().config.SetRadixBitsToExternal();
+	fixture.Keys(0, STANDARD_VECTOR_SIZE);
+	fixture.Sink();
+	auto &ht = *fixture.Local().ht;
+	ht.Abandon();
+	ht.SkipLookups();
+	fixture.Sink();
+	REQUIRE(ht.Count() == STANDARD_VECTOR_SIZE);
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2)) == STANDARD_VECTOR_SIZE);
+}
+
 TEST_CASE("Aggregate growth converges when cardinality is just above an occupancy limit", "[radix_ht_sink]") {
 	RadixSinkFixture fixture("2GB", false, LogicalType::BIGINT);
 	idx_t previous_capacity = fixture.Global().config.sink_capacity;

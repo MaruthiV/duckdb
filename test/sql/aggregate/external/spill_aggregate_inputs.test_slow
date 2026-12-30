@@ -1,0 +1,57 @@
+# name: test/sql/aggregate/external/spill_aggregate_inputs.test_slow
+# description: Wide filtered aggregates preserve shared inputs and NULLs across spills
+# group: [external]
+
+require vector_size 2048
+
+statement ok
+SET threads=4;
+
+statement ok
+SET memory_limit='128MiB';
+
+# Each group gets one row per bucket. The last buckets arrive while lookups are skipped.
+statement ok
+CREATE TEMP TABLE totals AS
+WITH data AS (
+    SELECT i % 81920 AS k, i // 81920 AS bucket,
+           IF(i % 13 = 0, NULL, i::DECIMAL(38, 6)) AS amount
+    FROM range(16 * 81920) t(i)
+)
+SELECT k, count(*) AS n, count(amount) FILTER (bucket = 15) AS present,
+       sum(CASE WHEN bucket = 0 THEN amount ELSE 0 END) AS b0,
+       sum(CASE WHEN bucket = 1 THEN amount ELSE 0 END) AS b1,
+       sum(CASE WHEN bucket = 2 THEN amount ELSE 0 END) AS b2,
+       sum(CASE WHEN bucket = 3 THEN amount ELSE 0 END) AS b3,
+       sum(CASE WHEN bucket = 4 THEN amount ELSE 0 END) AS b4,
+       sum(CASE WHEN bucket = 5 THEN amount ELSE 0 END) AS b5,
+       sum(CASE WHEN bucket = 6 THEN amount ELSE 0 END) AS b6,
+       sum(CASE WHEN bucket = 7 THEN amount ELSE 0 END) AS b7,
+       sum(CASE WHEN bucket = 8 THEN amount ELSE 0 END) AS b8,
+       sum(CASE WHEN bucket = 9 THEN amount ELSE 0 END) AS b9,
+       sum(CASE WHEN bucket = 10 THEN amount ELSE 0 END) AS b10,
+       sum(CASE WHEN bucket = 11 THEN amount ELSE 0 END) AS b11,
+       sum(CASE WHEN bucket = 12 THEN amount ELSE 0 END) AS b12,
+       sum(CASE WHEN bucket = 13 THEN amount ELSE 0 END) AS b13,
+       sum(CASE WHEN bucket = 14 THEN amount ELSE 0 END) AS b14,
+       sum(amount) FILTER (bucket = 15) AS b15
+FROM data
+GROUP BY k;
+
+query II
+SELECT count(*), count(*) FILTER (n <> 16 OR present <> (b15 IS NOT NULL)::INTEGER)
+FROM totals;
+----
+81920	0
+
+# Other buckets contribute zeros to the CASE sums. The filtered sum can stay NULL.
+query II
+WITH cells AS (
+    SELECT k + bucket[2:]::INTEGER * 81920 AS i, amount
+    FROM totals UNPIVOT INCLUDE NULLS (amount FOR bucket IN (COLUMNS('^b[0-9]+$')))
+)
+SELECT count(*), count(*) FILTER (amount IS DISTINCT FROM
+    CASE WHEN i % 13 <> 0 THEN i WHEN i < 15 * 81920 THEN 0 END)
+FROM cells;
+----
+1310720	0
