@@ -1,3 +1,4 @@
+#include "duckdb/execution/aggregate/aggregate_input_spilling.hpp"
 #include "duckdb/function/aggregate_state.hpp"
 #include "duckdb/execution/radix_partitioned_hashtable.hpp"
 #include "duckdb/execution/aggregate/radix_ht_sink_state.hpp"
@@ -236,8 +237,11 @@ void RadixHTLocalSourceState::Finalize(RadixHTGlobalSinkState &sink, RadixHTGlob
 		const auto n_threads = TaskScheduler::GetScheduler(gstate.context).NumberOfThreads();
 		const auto memory_limit = BufferManager::GetBufferManager(gstate.context).GetMaxMemory();
 		const idx_t thread_limit = LossyNumericCast<idx_t>(0.6 * double(memory_limit) / double(n_threads));
-		const auto size_per_entry = partition.SizeInBytes() / MaxValue<idx_t>(partition.Count(), 1) +
-		                            idx_t(GroupedAggregateHashTable::LOAD_FACTOR * sizeof(ht_entry_t));
+		auto row_width = partition.SizeInBytes() / MaxValue<idx_t>(partition.Count(), 1);
+		if (sink.input_spill_plan) {
+			row_width = MaxValue(row_width, sink.config.row_width);
+		}
+		const auto size_per_entry = row_width + idx_t(GroupedAggregateHashTable::LOAD_FACTOR * sizeof(ht_entry_t));
 		const auto capacity_limit =
 		    MaxValue(NextPowerOfTwo(thread_limit / size_per_entry), GroupedAggregateHashTable::InitialCapacity());
 		ht = sink.radix_ht.CreateHT(gstate.context, MinValue(capacity, capacity_limit), 0);
@@ -247,7 +251,11 @@ void RadixHTLocalSourceState::Finalize(RadixHTGlobalSinkState &sink, RadixHTGlob
 		partition.combine_chunk_count += input->Rows().ChunkCount();
 	}
 	for (auto &input : partition.data) {
-		ht->Combine(*input, &partition.combined_chunks);
+		if (sink.input_spill_plan && !input->Rows().GetLayout().AggregateCount()) {
+			sink.input_spill_plan->Replay(gstate.context, sink.radix_ht, *ht, input->Rows(), partition.combined_chunks);
+		} else {
+			ht->Combine(*input, &partition.combined_chunks);
+		}
 	}
 	partition.data.clear();
 	if (imports_states) {

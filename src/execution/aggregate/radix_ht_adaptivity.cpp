@@ -3,10 +3,18 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/execution/aggregate/aggregate_input_spilling.hpp"
 #include "duckdb/execution/aggregate/radix_ht_sink_state.hpp"
 #include "duckdb/main/client_context.hpp"
 
 namespace duckdb {
+
+bool RadixHTAdaptivity::HasWideRows(const RadixHTConfig &config) {
+	// At the lookup cutoff, one fill should save at least the size of a replacement index.
+	const auto groups = GroupedAggregateHashTable::ResizeThreshold(config.sink_capacity);
+	const auto saved = static_cast<double>(groups) * MINIMUM_LOOKUP_REDUCTION * static_cast<double>(config.row_width);
+	return saved >= static_cast<double>(2 * config.sink_capacity * sizeof(ht_entry_t));
+}
 
 RadixHTAdaptivity::SinkResult RadixHTAdaptivity::HandleSinkBoundary(RadixHTGlobalSinkState &gstate,
                                                                     RadixHTLocalSinkState &lstate,
@@ -109,9 +117,13 @@ bool RadixHTAdaptivity::TryGrow(RadixHTGlobalSinkState &gstate, RadixHTLocalSink
 void RadixHTAdaptivity::MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, const RadixHTLocalSinkState &lstate) {
 	auto &ht = *lstate.ht;
 	const auto &state = ht.GetAdaptivityState();
+	const bool spill_input = lstate.spilling && gstate.input_spill_plan;
+	// A single worker keeps its index until it spills.
+	if (!spill_input && gstate.sink_worker_count <= RadixHTConfig::GROW_STRATEGY_THREAD_THRESHOLD) {
+		return;
+	}
 	// Retries run at table boundaries, so keep each append-only fill within the retry window.
-	if (state.LookupsSkipped() || gstate.sink_worker_count <= RadixHTConfig::GROW_STRATEGY_THREAD_THRESHOLD ||
-	    GroupedAggregateHashTable::ResizeThreshold(ht.Capacity()) > MAX_LOOKUP_RETRY_ROWS) {
+	if (state.LookupsSkipped() || GroupedAggregateHashTable::ResizeThreshold(ht.Capacity()) > MAX_LOOKUP_RETRY_ROWS) {
 		return;
 	}
 
@@ -135,6 +147,12 @@ void RadixHTAdaptivity::MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, c
 	if (reduction < MINIMUM_LOOKUP_REDUCTION && recent_reduction < MINIMUM_LOOKUP_REDUCTION) {
 		retry_interval_rows = ClampValue(lstate.GetMaterializedCount() / LOOKUP_RETRY_MATERIALIZED_ROWS_DIVISOR,
 		                                 MIN_LOOKUP_RETRY_ROWS, MAX_LOOKUP_RETRY_ROWS);
+		if (spill_input) {
+			// Each retry seals the current partitions. Give narrower rows the same byte budget.
+			const auto bytes = retry_interval_rows * gstate.config.row_width;
+			retry_interval_rows =
+			    MinValue(MAX_LOOKUP_RETRY_ROWS, bytes / gstate.input_spill_plan->layout->GetRowWidth());
+		}
 		ht.SkipLookups();
 	}
 }

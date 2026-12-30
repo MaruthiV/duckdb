@@ -3,6 +3,7 @@ add_library_unity(
   OBJECT
   aggregate_data.cpp
   aggregate_hashtable.cpp
+  aggregate_input_spilling.cpp
   aggregate_state_spilling.cpp
   base_aggregate_hashtable.cpp
   perfect_aggregate_hashtable.cpp

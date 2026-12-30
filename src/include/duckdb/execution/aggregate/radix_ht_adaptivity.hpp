@@ -13,18 +13,22 @@
 namespace duckdb {
 
 class GroupedAggregateHashTable;
+struct RadixHTConfig;
 class RadixHTGlobalSinkState;
 class RadixHTLocalSinkState;
 
 //! Policy for growth, abandonment and lookups of one local sink HT.
-//! Lookup decisions are independent of HLL and external aggregation.
 class RadixHTAdaptivity {
 public:
 	enum class SinkResult { UNCHANGED, ABANDONED, GROWN };
 
 public:
+	//! Whether the cost of materializing duplicate states warrants a separate spill layout.
+	static bool HasWideRows(const RadixHTConfig &config);
 	//! Handle a full local table or memory pressure.
 	SinkResult HandleSinkBoundary(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, bool memory_pressure);
+	//! Periodically retry lookups at an empty pointer table.
+	void MaybeResumeLookups(GroupedAggregateHashTable &ht) const;
 	void Reset();
 
 	//! Minimum cumulative input before lookups may first be skipped
@@ -37,8 +41,6 @@ private:
 	static bool TryGrow(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate);
 	//! Consider skipping lookups using the completed cycle, before abandonment.
 	void MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, const RadixHTLocalSinkState &lstate);
-	//! Periodically retry lookups at the existing capacity, after abandonment.
-	void MaybeResumeLookups(GroupedAggregateHashTable &ht) const;
 
 private:
 	static constexpr idx_t LOOKUP_HISTORY_DECAY_THRESHOLD_ROWS = 128ULL * 1024;
