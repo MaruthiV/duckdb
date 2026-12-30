@@ -46,6 +46,10 @@ public:
 	void Clear();
 	static void Clear(vector<unique_ptr<AggregateData>> &data, ErrorData &error);
 
+public:
+	//! Publication order of the original batch, shared by its repartitioned children.
+	idx_t batch_index = 0;
+
 private:
 	//! Arena lifetimes shared by the rows and their repartitioned children.
 	shared_ptr<Allocators> allocators;
