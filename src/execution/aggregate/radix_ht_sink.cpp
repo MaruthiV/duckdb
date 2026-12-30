@@ -273,8 +273,9 @@ bool RadixHTLocalSinkState::TrySpillInput(RadixHTGlobalSinkState &gstate, DataCh
 		}
 		spilled_input = make_uniq<AggregateInputSpill>(gstate.context, plan, bits);
 	}
-	spilled_input->Append(group_chunk, payload, ht->HashSkippedGroups(group_chunk));
-	adaptivity.MaybeResumeLookups(*ht);
+	auto &hashes = ht->HashSkippedGroups(group_chunk);
+	spilled_input->Append(group_chunk, payload, hashes);
+	adaptivity.MaybeResumeLookups(*ht, hashes);
 	return true;
 }
 

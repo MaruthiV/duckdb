@@ -3,6 +3,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/types/hyperloglog.hpp"
 #include "duckdb/execution/aggregate/aggregate_input_spilling.hpp"
 #include "duckdb/execution/aggregate/radix_ht_sink_state.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -157,10 +158,20 @@ void RadixHTAdaptivity::MaybeSkipLookups(const RadixHTGlobalSinkState &gstate, c
 	}
 }
 
-void RadixHTAdaptivity::MaybeResumeLookups(GroupedAggregateHashTable &ht) const {
+void RadixHTAdaptivity::MaybeResumeLookups(GroupedAggregateHashTable &ht, optional_ptr<const Vector> hashes) const {
 	const auto &state = ht.GetAdaptivityState();
-	if (state.LookupsSkipped() && state.GetSkippedInputCount() >= retry_interval_rows) {
+	if (!state.LookupsSkipped()) {
+		return;
+	}
+	if (state.GetSkippedInputCount() >= retry_interval_rows) {
 		ht.ResumeLookups();
+	} else if (hashes) {
+		// Retry early if the chunk we just partitioned contains mostly repeated keys.
+		HyperLogLogP<8> groups;
+		groups.Update(*hashes);
+		if (groups.Count() < hashes->size() / 2) {
+			ht.ResumeLookups();
+		}
 	}
 }
 

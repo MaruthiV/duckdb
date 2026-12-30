@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 
 namespace duckdb {
 
@@ -16,6 +17,7 @@ class GroupedAggregateHashTable;
 struct RadixHTConfig;
 class RadixHTGlobalSinkState;
 class RadixHTLocalSinkState;
+class Vector;
 
 //! Policy for growth, abandonment and lookups of one local sink HT.
 class RadixHTAdaptivity {
@@ -27,13 +29,13 @@ public:
 	static bool HasWideRows(const RadixHTConfig &config);
 	//! Handle a full local table or memory pressure.
 	SinkResult HandleSinkBoundary(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, bool memory_pressure);
-	//! Periodically retry lookups at an empty pointer table.
-	void MaybeResumeLookups(GroupedAggregateHashTable &ht) const;
+	//! Retry at an empty pointer table, using the last spilled chunk if available.
+	void MaybeResumeLookups(GroupedAggregateHashTable &ht, optional_ptr<const Vector> hashes = nullptr) const;
 	void Reset();
 
 	//! Minimum cumulative input before lookups may first be skipped
 	static constexpr idx_t MIN_INPUT_ROWS_BEFORE_LOOKUP_SKIP = 1024ULL * 1024;
-	//! Minimum input processed while skipping before retrying lookups
+	//! Minimum interval between scheduled lookup retries
 	static constexpr idx_t MIN_LOOKUP_RETRY_ROWS = 128ULL * 1024;
 
 private:

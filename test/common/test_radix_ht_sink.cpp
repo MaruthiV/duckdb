@@ -1400,6 +1400,43 @@ TEST_CASE("External aggregates defer wide states only while skipping lookups", "
 	REQUIRE(fixture.ScanGroupCount(Value::BIGINT(2 + skipped / STANDARD_VECTOR_SIZE)) == STANDARD_VECTOR_SIZE);
 }
 
+TEST_CASE("A sequential aggregate retries lookups when spilled keys start repeating", "[radix_ht_sink]") {
+	if (STANDARD_VECTOR_SIZE < 4) {
+		// A chunk needs more than two rows for a majority of its keys to be duplicates.
+		return;
+	}
+	RadixSinkFixture fixture("256MiB", true, LogicalType::VARCHAR, 4, "count(*)", WideInlineState);
+	auto &global = fixture.Global();
+	fixture.radix->AdjustScheduledWorkers(*fixture.con.context, global, 1, false);
+	REQUIRE(global.sink_worker_count == 1);
+
+	// Reach the lookup threshold without materializing a million wide groups.
+	fixture.Keys(0, 1);
+	for (idx_t offset = 0; offset < RadixHTAdaptivity::MIN_INPUT_ROWS_BEFORE_LOOKUP_SKIP;
+	     offset += STANDARD_VECTOR_SIZE) {
+		fixture.Sink();
+	}
+	auto &local = fixture.Local();
+	auto &ht = *local.ht;
+	REQUIRE_FALSE(global.external);
+	global.config.SetRadixBitsToExternal();
+	fixture.Keys(0, STANDARD_VECTOR_SIZE);
+	fixture.Sink();
+	local.adaptivity.HandleSinkBoundary(global, local, false);
+	REQUIRE(ht.GetAdaptivityState().LookupsSkipped());
+	fixture.Sink();
+	REQUIRE(ht.GetAdaptivityState().LookupsSkipped());
+	REQUIRE(ht.GetMaterializedCount() == 0);
+
+	fixture.Keys(0, 1);
+	fixture.Sink();
+	REQUIRE_FALSE(ht.GetAdaptivityState().LookupsSkipped());
+	fixture.Sink();
+	REQUIRE(ht.Count() == 1);
+	fixture.Combine(0);
+	REQUIRE(fixture.ScanGroupCount() == STANDARD_VECTOR_SIZE);
+}
+
 static void CheckAggregateLookupRetry(bool split) {
 	RadixSinkFixture fixture(
 	    "256MiB", true, LogicalType::VARCHAR, 4, "sum(i::HUGEINT)", [](BoundAggregateExpression &aggregate) {
